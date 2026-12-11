@@ -112,10 +112,33 @@ def connect_wifi(config: dict, timeout_sec: int = 15) -> bool:
     while not wlan.isconnected() and time.time() < deadline:
         time.sleep_ms(100)
 
-    return wlan.isconnected()
+    if not wlan.isconnected():
+        disconnect_wifi()
+        return False
+    return True
 
 
-def sync_ntp_time(tz_offset_hours: int = -5, config: dict = None) -> str:
+def disconnect_wifi() -> None:
+    try:
+        import network
+
+        wlan = network.WLAN(network.STA_IF)
+        if wlan.isconnected():
+            wlan.disconnect()
+        wlan.active(False)
+    except Exception:
+        pass
+
+
+def _format_time_12h(hour24: int, minute: int) -> str:
+    ampm = "AM" if hour24 < 12 else "PM"
+    hour12 = hour24 % 12
+    if hour12 == 0:
+        hour12 = 12
+    return f"{hour12}:{minute:02d} {ampm}"
+
+
+def sync_ntp_time(tz_offset_hours: int = -5, config: dict = None, update_config: bool = True) -> str:
     try:
         import ntptime
 
@@ -128,7 +151,7 @@ def sync_ntp_time(tz_offset_hours: int = -5, config: dict = None) -> str:
 
     if sys_epoch >= 800000000:
         now_epoch = sys_epoch
-        if isinstance(config, dict):
+        if update_config and isinstance(config, dict):
             config["last_sync_epoch"] = sys_epoch
     elif cfg_epoch >= 800000000:
         now_epoch = cfg_epoch
@@ -136,14 +159,8 @@ def sync_ntp_time(tz_offset_hours: int = -5, config: dict = None) -> str:
         now_epoch = 847982408
 
     t = time.localtime(now_epoch + int(tz_offset_hours * 3600))
-    hour24 = t[3]
-    minute = t[4]
-    ampm = "AM" if hour24 < 12 else "PM"
-    hour12 = hour24 % 12
-    if hour12 == 0:
-        hour12 = 12
-    time_str = f"{hour12}:{minute:02d} {ampm}"
-    if isinstance(config, dict) and sys_epoch >= 800000000:
+    time_str = _format_time_12h(t[3], t[4])
+    if update_config and isinstance(config, dict) and sys_epoch >= 800000000:
         config["last_sync_time_str"] = time_str
     return f"TODAY  •  {time_str}"
 
@@ -151,27 +168,37 @@ def sync_ntp_time(tz_offset_hours: int = -5, config: dict = None) -> str:
 def format_offline_sync_str(config: dict) -> str:
     """
     Formats SYNC when status is OFFLINE:
-    - 'TODAY  •  H:MM AM/PM' if last sync was today
-    - 'YESTERDAY' if last sync was 1 day ago
-    - 'X DAYS AGO' if last sync was >= 2 days ago
+    - 'TODAY  •  H:MM AM/PM' if current clock is valid and last sync was today
+    - 'YESTERDAY' if current clock is valid and last sync was 1 day ago
+    - 'X DAYS AGO' if current clock is valid and last sync was >= 2 days ago
+    - 'MON D  •  H:MM AM/PM' (e.g. 'DEC 9  •  12:14 PM') if clock is unset (e.g. cold boot offline)
     """
     tz_sec = int(config.get("timezone_offset_hours", -5)) * 3600
     last_epoch = config.get("last_sync_epoch")
     last_time = config.get("last_sync_time_str")
     now_epoch = int(time.time())
     cur_year = time.localtime(now_epoch)[0]
-    if last_epoch is not None and cur_year >= 2025:
-        cur_day = (now_epoch + tz_sec) // 86400
-        last_day = (int(last_epoch) + tz_sec) // 86400
-        days_diff = cur_day - last_day
-        if days_diff <= 0:
-            return f"TODAY  •  {last_time}" if last_time else "TODAY"
-        elif days_diff == 1:
-            return "YESTERDAY"
-        else:
-            return f"{days_diff} DAYS AGO"
+    if last_epoch is not None and int(last_epoch) >= 800000000:
+        last_ep = int(last_epoch)
+        if cur_year >= 2025 and now_epoch >= last_ep - 300:
+            cur_day = (now_epoch + tz_sec) // 86400
+            last_day = (last_ep + tz_sec) // 86400
+            days_diff = cur_day - last_day
+            if days_diff == 0:
+                return f"TODAY  •  {last_time}" if last_time else "TODAY"
+            elif days_diff == 1:
+                return "YESTERDAY"
+            elif days_diff >= 2:
+                return f"{days_diff} DAYS AGO"
+        # Clock is unset (e.g. after power loss without Wi-Fi) or behind last_sync_epoch:
+        # show the actual calendar date & time of the last successful sync instead of claiming TODAY.
+        lt = time.localtime(last_ep + tz_sec)
+        months = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+        mon_str = months[lt[1] - 1]
+        time_str = _format_time_12h(lt[3], lt[4])
+        return f"{mon_str} {lt[2]}  •  {time_str}"
     if last_time:
-        return f"TODAY  •  {last_time}"
+        return f"LAST  •  {last_time}"
     return "NEVER"
 
 
@@ -795,11 +822,7 @@ def render_dashboard_on_inkplate(display, telemetry: dict, sync_str: str, status
             draw_text(display, bx + 10, 660 + 30, psi_str, size=22, ink_level=0)
 
     # 9. Inkplate 10 Battery Icon Fill (below ground line right-aligned next to 'INKPLATE 10', X=1128, Y=748)
-    try:
-        ink_v = float(display.read_battery()) if hasattr(display, "read_battery") else 4.0
-    except Exception:
-        ink_v = 4.0
-    ink_pct = max(0, min(100, int(round((ink_v - 3.30) / (4.20 - 3.30) * 100.0))))
+    ink_v, ink_pct = _get_inkplate_battery(display)
     ib_x, ib_y, ib_inner_w, ib_inner_h = 1128 + 3, 740 + 8 + 3, 26, 10
     ib_fill_w = max(0, min(ib_inner_w, int(round(ib_inner_w * (ink_pct / 100.0)))))
     if ib_fill_w > 0:
@@ -821,12 +844,83 @@ def render_dashboard_on_inkplate(display, telemetry: dict, sync_str: str, status
 LOG_MAX_LINES = 504  # 14 days * 36 active-hour syncs/day
 
 
+def _lipo_voltage_to_pct(v: float) -> int:
+    """Maps a calibrated single-cell LiPo voltage (3.30V-4.20V) to 0-100%."""
+    curve = (
+        (4.20, 100),
+        (4.10, 90),
+        (4.00, 78),
+        (3.90, 64),
+        (3.80, 46),
+        (3.70, 25),
+        (3.60, 12),
+        (3.50, 5),
+        (3.30, 0),
+    )
+    if v >= curve[0][0]:
+        return 100
+    if v <= curve[-1][0]:
+        return 0
+    for i in range(len(curve) - 1):
+        v_hi, p_hi = curve[i]
+        v_lo, p_lo = curve[i + 1]
+        if v >= v_lo:
+            frac = (v - v_lo) / (v_hi - v_lo)
+            return int(round(p_lo + frac * (p_hi - p_lo)))
+    return 0
+
+
 def _get_inkplate_battery(display) -> tuple:
-    try:
-        ink_v = float(display.read_battery()) if (display and hasattr(display, "read_battery")) else 4.03
-    except Exception:
-        ink_v = 4.03
-    ink_pct = max(0, min(100, int(round((ink_v - 3.30) / (4.20 - 3.30) * 100.0))))
+    ink_v = None
+    if display is not None:
+        # 1. Prefer ESP32 factory-calibrated ADC.read_uv() via VBAT_EN / VBAT.
+        # Soldered's Inkplate 10 read_battery() uses uncalibrated (raw/4095)*1.1*3.548*2,
+        # which over-reports by ~13-14% (~4.75V for a 4.2V cell), pinning the gauge at 100%.
+        try:
+            vbat_en = getattr(display, "VBAT_EN", None)
+            vbat_adc = getattr(display, "VBAT", None)
+            if vbat_en is not None and vbat_adc is not None and hasattr(vbat_adc, "read_uv"):
+                vbat_en.value(1)
+                time.sleep_ms(5)
+                vbat_adc.read_uv()  # discard initial settling sample
+                uv_sum = 0
+                for _ in range(8):
+                    uv_sum += vbat_adc.read_uv()
+                vbat_en.value(0)
+                v_cand = (uv_sum / 8.0) * 2.0 / 1000000.0
+                # Handle boards with active-low VBAT_EN polarity
+                if v_cand < 1.0:
+                    vbat_en.value(0)
+                    time.sleep_ms(5)
+                    vbat_adc.read_uv()
+                    uv_sum = 0
+                    for _ in range(8):
+                        uv_sum += vbat_adc.read_uv()
+                    v_cand2 = (uv_sum / 8.0) * 2.0 / 1000000.0
+                    if v_cand2 >= 1.0:
+                        vbat_en.value(1)
+                        v_cand = v_cand2
+                    else:
+                        vbat_en.value(0)
+                if 2.0 <= v_cand <= 5.0:
+                    ink_v = v_cand
+        except Exception:
+            pass
+
+        # 2. Fallback to display.read_battery() with calibration compensation.
+        # Soldered's Inkplate 10 MicroPython firmware computes (raw/4095)*1.1*3.548133892*2,
+        # which over-reports across the full range by ~1.133x (~4.76V for a 4.20V cell).
+        if ink_v is None and hasattr(display, "read_battery"):
+            try:
+                raw_v = float(display.read_battery())
+                if raw_v > 0.5:
+                    ink_v = raw_v * (4.20 / 4.76)
+            except Exception:
+                pass
+
+    if ink_v is None:
+        ink_v = 4.0
+    ink_pct = _lipo_voltage_to_pct(ink_v)
     return ink_v, ink_pct
 
 
@@ -1145,6 +1239,8 @@ def render_page2_on_inkplate(display, telemetry: dict, sync_str: str, status: st
     max_soc = int(round(max(socs_7d)))
 
     # Count charging sessions & kWh added across 7d log, and detect charge intervals
+    # Any gap > 10h (larger than overnight quiet hours) is treated as an offline/power-loss gap.
+    GAP_SEC = 10 * 3600
     n_charges = 0
     kwh_added = 0.0
     in_charge = False
@@ -1157,6 +1253,16 @@ def render_page2_on_inkplate(display, telemetry: dict, sync_str: str, status: st
     for i in range(1, len(recs_7d)):
         prev_r = recs_7d[i - 1]
         curr_r = recs_7d[i]
+        dt = curr_r["t"] - prev_r["t"]
+        if dt > GAP_SEC:
+            if chg_start_t is not None:
+                in_charge = False
+                delta = (last_chg_soc - chg_start_soc) if last_chg_soc is not None else 0
+                if delta >= 4.0:
+                    charge_windows.append((chg_start_t, last_chg_t, f"+{int(round(delta))}%"))
+                chg_start_t = None
+                chg_start_soc = None
+            continue
         dsoc = float(curr_r["soc"]) - float(prev_r["soc"])
         is_charging = (curr_r.get("chg") == "charging_active" and dsoc >= 0.0) or (dsoc >= 1.5)
         if is_charging:
@@ -1205,8 +1311,15 @@ def render_page2_on_inkplate(display, telemetry: dict, sync_str: str, status: st
             py = int(round(p1_y1 - (float(r["soc"]) / 100.0) * p1_h))
             pts_p1.append((px, py))
 
-    # Fast byte-level area fill under SOC curve (GS4 level 6 = light gray)
+    # Fast byte-level area fill under SOC curve (GS4 level 6 = light gray); skip across logging gaps
+    p1_gaps = set()
+    if len(recs_7d) > 1:
+        for idx in range(len(recs_7d) - 1):
+            if (recs_7d[idx + 1]["t"] - recs_7d[idx]["t"]) > GAP_SEC:
+                p1_gaps.add(idx)
     for idx in range(len(pts_p1) - 1):
+        if idx in p1_gaps:
+            continue
         xa, ya = pts_p1[idx]
         xb, yb = pts_p1[idx + 1]
         if xb >= xa:
@@ -1268,9 +1381,12 @@ def render_page2_on_inkplate(display, telemetry: dict, sync_str: str, status: st
     warn_y = int(round(p1_y1 - 0.15 * p1_h))
     _fb_dashed_line(fb, p1_x0, warn_y, p1_x1, warn_y, dash=8, gap=4, c=2, w=1)
 
-    # Bold black SOC curve & terminal dot
+    # Bold black SOC curve & terminal dot (dashed bridge across offline/power-loss gaps)
     for idx in range(len(pts_p1) - 1):
-        _fb_line(fb, pts_p1[idx][0], pts_p1[idx][1], pts_p1[idx + 1][0], pts_p1[idx + 1][1], c=0, w=3)
+        if idx in p1_gaps:
+            _fb_dashed_line(fb, pts_p1[idx][0], pts_p1[idx][1], pts_p1[idx + 1][0], pts_p1[idx + 1][1], dash=4, gap=5, c=3, w=2)
+        else:
+            _fb_line(fb, pts_p1[idx][0], pts_p1[idx][1], pts_p1[idx + 1][0], pts_p1[idx + 1][1], c=0, w=3)
     _fb_circle(fb, pts_p1[-1][0], pts_p1[-1][1], r=4, fill_c=0, inner_c=7)
 
     # Spread overlapping charge callout labels cleanly apart (min 6px gap) and stamp inside top of chart
@@ -1389,17 +1505,25 @@ def render_page2_on_inkplate(display, telemetry: dict, sync_str: str, status: st
         clamped = max(40.0, min(90.0, float(tf)))
         return int(round(p3_y1 - ((clamped - 40.0) / 50.0) * p3_h))
 
+    p3_gaps = set()
     if len(recs_7d) == 1:
         ext_pts = [(p3_x0, _temp_y(cur_te)), (p3_x1, _temp_y(cur_te))]
         cab_pts = [(p3_x0, _temp_y(cur_tc)), (p3_x1, _temp_y(cur_tc))]
         pack_pts = [(p3_x0, _temp_y(cur_tp)), (p3_x1, _temp_y(cur_tp))]
     else:
         step3 = max(1, len(recs_7d) // 24)
-        s3 = recs_7d[::step3]
-        if s3[-1] is not recs_7d[-1]:
-            s3.append(recs_7d[-1])
+        s3_idxs = list(range(0, len(recs_7d), step3))
+        if s3_idxs[-1] != len(recs_7d) - 1:
+            s3_idxs.append(len(recs_7d) - 1)
+        for si in range(len(s3_idxs) - 1):
+            a_i, b_i = s3_idxs[si], s3_idxs[si + 1]
+            for j in range(a_i, b_i):
+                if (recs_7d[j + 1]["t"] - recs_7d[j]["t"]) > GAP_SEC:
+                    p3_gaps.add(si)
+                    break
         ext_pts, cab_pts, pack_pts = [], [], []
-        for r in s3:
+        for idx_r in s3_idxs:
+            r = recs_7d[idx_r]
             frac = ((r["t"] - t_7d_start) / (7.0 * 86400.0)) if use_full_7d_scale else ((r["t"] - t_first) / float(t_span))
             frac = max(0.0, min(1.0, frac))
             px = int(round(p3_x0 + frac * p3_w))
@@ -1408,11 +1532,14 @@ def render_page2_on_inkplate(display, telemetry: dict, sync_str: str, status: st
             pack_pts.append((px, _temp_y(r.get("tp", 68))))
 
     for i in range(len(ext_pts) - 1):
-        _fb_line(fb, ext_pts[i][0], ext_pts[i][1], ext_pts[i + 1][0], ext_pts[i + 1][1], c=3, w=2)
+        if i not in p3_gaps:
+            _fb_line(fb, ext_pts[i][0], ext_pts[i][1], ext_pts[i + 1][0], ext_pts[i + 1][1], c=3, w=2)
     for i in range(len(cab_pts) - 1):
-        _fb_dashed_line(fb, cab_pts[i][0], cab_pts[i][1], cab_pts[i + 1][0], cab_pts[i + 1][1], dash=5, gap=3, c=0, w=2)
+        if i not in p3_gaps:
+            _fb_dashed_line(fb, cab_pts[i][0], cab_pts[i][1], cab_pts[i + 1][0], cab_pts[i + 1][1], dash=5, gap=3, c=0, w=2)
     for i in range(len(pack_pts) - 1):
-        _fb_line(fb, pack_pts[i][0], pack_pts[i][1], pack_pts[i + 1][0], pack_pts[i + 1][1], c=0, w=3)
+        if i not in p3_gaps:
+            _fb_line(fb, pack_pts[i][0], pack_pts[i][1], pack_pts[i + 1][0], pack_pts[i + 1][1], c=0, w=3)
     _fb_circle(fb, pack_pts[-1][0], pack_pts[-1][1], r=4, fill_c=0)
 
     for i in range(7):
@@ -1624,9 +1751,15 @@ def run(display=None) -> None:
         _set_active_page(cur_page)
         stay_awake_ms = 15000
         if connect_wifi(config):
-            active_sync = sync_ntp_time(int(config.get("timezone_offset_hours", -5)), config=config)
+            tz_off = int(config.get("timezone_offset_hours", -5))
+            active_sync = sync_ntp_time(tz_off, config=config, update_config=False)
             try:
                 active_telem = fetch_all_r2_telemetry(config)
+                sys_epoch = int(time.time())
+                if sys_epoch >= 800000000:
+                    config["last_sync_epoch"] = sys_epoch
+                    lt = time.localtime(sys_epoch + tz_off * 3600)
+                    config["last_sync_time_str"] = _format_time_12h(lt[3], lt[4])
                 config["last_telemetry"] = active_telem
                 save_sd_config_atomic(config)
                 append_telemetry_log(active_telem, config, display=display)
@@ -1636,8 +1769,11 @@ def run(display=None) -> None:
                 print("Telemetry error, rendering OFFLINE state:", e)
                 active_sync = format_offline_sync_str(config)
                 active_status = "OFFLINE"
+            finally:
+                disconnect_wifi()
         else:
             print("Wi-Fi connection failed, rendering OFFLINE state.")
+            disconnect_wifi()
             active_sync = format_offline_sync_str(config)
             active_status = "OFFLINE"
 
@@ -1706,6 +1842,11 @@ def run(display=None) -> None:
 
     fb_cache.clear()
     gc.collect()
+    try:
+        if hasattr(display, "eink_off"):
+            display.eink_off()
+    except Exception:
+        pass
     try:
         if wake_pin is not None:
             wake_pin.irq(handler=None)

@@ -50,14 +50,11 @@ except Exception:
     pass
 
 caches_ready = rle_cache.cache_exists(1) and rle_cache.cache_exists(2)
-is_timer_sync = (wake_reason == 4)
+is_btn_wake = (wake_reason == 2) or btn_pressed
 
-if caches_ready and not is_timer_sync:
+if caches_ready and is_btn_wake:
     saved_page = _get_page()
-    if wake_reason == 2 or btn_pressed:
-        cur_page = 2 if saved_page == 1 else 1
-    else:
-        cur_page = saved_page
+    cur_page = 2 if saved_page == 1 else 1
     _set_page(cur_page)
 
     print(f"FAST FLIP: Showing Page {cur_page} from cache...")
@@ -118,9 +115,14 @@ if caches_ready and not is_timer_sync:
             t_wait = time.ticks_ms()
         time.sleep_ms(20)
 
-    # 5. Clean up SPIRAM and re-arm EXT0 wake for deep sleep
+    # 5. Clean up SPIRAM, power down e-ink rails, and re-arm EXT0 wake for deep sleep
     fb_cache.clear()
     gc.collect()
+    try:
+        if hasattr(display, "eink_off"):
+            display.eink_off()
+    except Exception:
+        pass
     try:
         wake_pin.irq(handler=None)
         import esp32
